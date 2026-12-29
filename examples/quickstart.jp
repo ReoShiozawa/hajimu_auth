@@ -1,0 +1,6 @@
+取り込む "./hajimu_auth.hjp" として A
+var verifier = A["検証子生成"]()
+var state = A["認証乱数"]()
+var nonce = A["random_token"]()
+var url = A["認可URL"]("https://id.example/authorize", "demo", "http://127.0.0.1:8123/cb", "openid profile", state, nonce, verifier)
+表示(url)
