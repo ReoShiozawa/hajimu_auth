@@ -7,16 +7,18 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 import json
+import os
 import subprocess
 import sys
 import tempfile
 
-binary = Path(sys.argv[1]).resolve()
+binary = Path(sys.argv[1]).resolve().as_posix()
 root = Path(__file__).resolve().parents[1]
 
 
 def run(script):
-    return subprocess.run([binary, script], check=True, timeout=25, cwd=root,
+    return subprocess.run([binary, Path(script).as_posix()], check=True, timeout=40, cwd=root,
+                          env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
                           capture_output=True, encoding="utf-8").stdout.splitlines()
 
 
@@ -72,7 +74,7 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
         return msg + "." + b64(openssl("dgst", "-sha256", "-sign", key, data=msg.encode()))
 
     openssl("genrsa", "-out", "key.pem", "2048")
-    pem = openssl("rsa", "-in", "key.pem", "-pubout").decode()
+    pem = openssl("rsa", "-in", "key.pem", "-pubout").decode().replace("\r\n", "\n")
     now = int(time.time())
     j = dict(iss="https://id.example", sub="user", aud="client", exp=now+600,
              iat=now, nonce="expected")
@@ -96,19 +98,34 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     for bad in [".".join(forged), "a.b", good+"=", good+".", token('{"sub":"x",'+json.dumps(j)[1:])]:
         call("verify_jwt", bad, *config, fail=True)
 
+    # Separate the trust anchor, TLS leaf and JWT signing keys.
     (folder / "cert.cnf").write_text("""[req]
 distinguished_name=dn
-x509_extensions=ext
 [dn]
-[ext]
+[root]
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+[server]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid:always
 subjectAltName=IP:127.0.0.1
-basicConstraints=critical,CA:TRUE
-""")
-    openssl("req", "-new", "-x509", "-key", "key.pem", "-days", "1", "-subj",
-            "/CN=127.0.0.1", "-config", "cert.cnf", "-out", "cert.pem")
-    cert = str(folder / "cert.pem")
+""", encoding="ascii")
+    openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+            "-keyout", "ca.key", "-days", "1", "-subj", "/CN=Hajimu Test Root",
+            "-config", "cert.cnf", "-extensions", "root", "-out", "ca.pem")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key",
+            "-subj", "/CN=127.0.0.1", "-config", "cert.cnf", "-out", "server.csr")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-set_serial", "2", "-days", "1", "-sha256", "-extfile", "cert.cnf",
+            "-extensions", "server", "-out", "server.pem")
+    openssl("verify", "-CAfile", "ca.pem", "-purpose", "sslserver", "server.pem")
+    cert = (folder / "ca.pem").as_posix()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert, str(folder / "key.pem"))
+    context.load_cert_chain(folder / "server.pem", folder / "server.key")
     received = []
     gets = []
     queue = []
@@ -128,6 +145,20 @@ basicConstraints=critical,CA:TRUE
         def log_message(self, *args):
             pass
 
+        def reply(self, data, status=200):
+            # Frame the message independently of the TLS close_notify handshake.
+            payload = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            if self.command == "GET":
+                self.send_header("Cache-Control", cache)
+                self.send_header("Age", str(age))
+            if status == 302:
+                self.send_header("Location", "/token")
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_GET(self):
             gets.append(self.path)
             if self.path == "/tenant/.well-known/openid-configuration":
@@ -141,24 +172,16 @@ basicConstraints=critical,CA:TRUE
             else:
                 self.send_error(503)
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", cache)
-            self.send_header("Age", str(age))
-            self.end_headers()
-            self.wfile.write(json.dumps(data).encode())
+            self.reply(data)
 
         def do_POST(self):
             received.append(parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()))
-            self.send_response(302 if self.path == "/redirect" else 200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Location", "/token")
-            self.end_headers()
             if self.path == "/invalid":
-                self.wfile.write(json.dumps(dict(access_token="demo\r\n", token_type="Bearer")).encode())
-                return
-            self.wfile.write(b'{"access_token":"demo","token_type":"Bearer","refresh_token":"next"}'
-                             if self.path != "/error" else b'{"error":"invalid_grant"}')
+                return self.reply(dict(access_token="demo\r\n", token_type="Bearer"))
+            if self.path == "/error":
+                return self.reply(dict(error="invalid_grant"))
+            self.reply(dict(access_token="demo", token_type="Bearer", refresh_token="next"),
+                       302 if self.path == "/redirect" else 200)
 
     with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
         server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -168,6 +191,7 @@ basicConstraints=critical,CA:TRUE
             base = f"https://127.0.0.1:{server.server_port}"
             issuer = base+"/tenant"
             call("exchange_code", base+"/token", *args, fail=True)
+            assert not received, "untrusted TLS must fail before sending the authorization code"
             result = call("exchange_code_with_ca", base+"/token", *args, cert)
             assert json.loads(result)["access_token"] == "demo"
             call("CA指定コード交換", base+"/redirect", *args, cert, fail=True)

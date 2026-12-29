@@ -2,7 +2,7 @@
 
 ## 公式パッケージの導入
 
-v0.1.0 は macOS arm64 向けです。はじむ v1.6.0 で検証しています。
+v0.1.1 の対象は macOS arm64、Linux x64（Ubuntu 24.04）、Windows x64（MSYS2 UCRT64）です。はじむ v1.6.0 を使用します。
 新しいプロジェクトでは最初に `nihongo pkg init` を実行します。
 
 ```sh
@@ -15,13 +15,27 @@ nihongo pkg add hajimu_auth
 
 はじむ v1.6.0 用。公開クライアントの OAuth 2.0 認可コードフロー（PKCE S256）、
 OIDC のトークンエンドポイント由来の ID トークン、RS256 JWT を扱う。
-macOS、C++17、Homebrew の libsodium と OpenSSL 3、システム libcurl が必要。
-JSON for Modern C++ 3.12.0 は同梱。パッケージ直下で実行する。
+## ソースビルドと試験
+
+C++17、libsodium、OpenSSL 3、libcurl を使用。JSON for Modern C++ 3.12.0 は同梱。
+
+- macOS：Xcode Command Line Tools、Homebrew の libsodium と openssl@3、システム libcurl。
+- Ubuntu 24.04 x64：build-essential、libsodium-dev、libssl-dev、libcurl4-openssl-dev、ca-certificates。試験は python3、openssl。
+- Windows x64：MSYS2 UCRT64 の make と、以下のネイティブパッケージ。
+  mingw-w64-ucrt-x86_64-gcc、mingw-w64-ucrt-x86_64-libsodium、
+  mingw-w64-ucrt-x86_64-openssl、mingw-w64-ucrt-x86_64-curl、
+  mingw-w64-ucrt-x86_64-python（試験のみ）。
+
+Windows では実行時にも UCRT64 の bin を PATH に含め、DLL と CA 証明書を利用できる状態にする。
+試験には UCRT64 の python3 と openssl を使い、ループバックHTTPS通信を許可する。
+パッケージ直下で実行する。
 
 ```sh
 make
 ../../../jp/nihongo examples/quickstart.jp
 make test HAJIMU=../../../jp/nihongo
+# Windows UCRT64
+make test HAJIMU=C:/path/to/hajimu.exe
 ```
 
 make に SODIUM と OPENSSL で各 prefix を指定可。Python 3 と openssl コマンドは試験専用。

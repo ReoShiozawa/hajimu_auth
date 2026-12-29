@@ -1,3 +1,6 @@
+#ifdef _WIN32
+#include <winsock2.h>
+#endif
 #include "common.hpp"
 #include "json.hpp"
 #include <sodium.h>
@@ -239,8 +242,16 @@ static Json request(const string& url,const string& ca,const string& payload="",
     set(CURLOPT_WRITEFUNCTION,receive);
     set(CURLOPT_WRITEDATA,&result);
     long code=0;
-    check(curl_easy_perform(c.get())==CURLE_OK &&
-          curl_easy_getinfo(c.get(),CURLINFO_RESPONSE_CODE,&code)==CURLE_OK && code==200,"HTTPS要求失敗");
+    auto rc=curl_easy_perform(c.get());
+    // Avoid logging the URL, response body or raw error buffer (potential secrets).
+    if(rc!=CURLE_OK){
+        long verify=0;
+        curl_easy_getinfo(c.get(),CURLINFO_SSL_VERIFYRESULT,&verify);
+        throw runtime_error("HTTPS要求失敗: curl="+to_string(int(rc))+" "+
+                            curl_easy_strerror(rc)+" TLS verify="+to_string(verify));
+    }
+    check(curl_easy_getinfo(c.get(),CURLINFO_RESPONSE_CODE,&code)==CURLE_OK,"HTTP状態取得失敗");
+    check(code==200,"HTTPS応答不正: HTTP "+to_string(code));
     return parse(result);
 }
 static Value tokens(const string& url,const string& ca,string payload){
