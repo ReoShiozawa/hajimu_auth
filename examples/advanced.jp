@@ -1,0 +1,19 @@
+取り込む "./hajimu_auth.hjp" として A
+// 回帰試験専用。ローカルの一時 TLS サーバーのポートだけを受け取る。
+var port = trim(入力())
+var issuer = "https://127.0.0.1:" + port + "/tenant"
+var h = A["CA指定発行者登録"](issuer, "client", "./ca.pem")
+assert(not is_null(h),A["エラー"]())
+var verifier = A["検証子生成"]()
+var response = A["発行者コード交換"](h, "https://app.example/cb", "code", verifier, "s", "s")
+assert(not is_null(response),A["エラー"]())
+var started = 1700000000
+表示(A["トークン有効期限"](response, started) - started)
+表示(A["トークン更新時刻"](response, started, 60) - started)
+var idToken = A["文字列項目"](response, "id_token")
+var refresh = A["文字列項目"](response, "refresh_token")
+var state = A["認証乱数"]()
+var logout = A["ログアウトURL"](h, idToken, "expected", "https://app.example/bye", state)
+表示(logout != null)
+表示(A["トークン失効"](h, refresh, "refresh_token"))
+表示(A["発行者解除"](h))

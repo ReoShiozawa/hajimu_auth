@@ -116,7 +116,7 @@ static int64_t timestamp(const Json& j,const char* k){
           "時刻クレームが不正です");
     return j[k].get<int64_t>();
 }
-template<class Select>
+template<bool access=false,class Select>
 static Json validate(const string& token,const string& issuer,const string& audience,
                      const string& nonce,Select selectKey){
     bool oidc=!nonce.empty();
@@ -126,7 +126,13 @@ static Json validate(const string& token,const string& issuer,const string& audi
     check(header.contains("alg") && header["alg"]=="RS256","RS256のみ対応します");
     for(auto& item:header.items())
         check(item.key()=="alg" || item.key()=="typ" || item.key()=="kid","未対応のJWTヘッダーです");
-    if(header.contains("typ"))
+    if constexpr(access){
+        // ID トークンや用途不明の JWT を API の認可に流用しない。
+        check(header.contains("typ") && header["typ"].is_string(),"アクセストークンのtypが必要です");
+        const auto& type=header["typ"].get_ref<const string&>();
+        check(curl_strequal(type.c_str(),"at+jwt") || curl_strequal(type.c_str(),"application/at+jwt"),
+              "アクセストークンのtyp不一致");
+    }else if(header.contains("typ"))
         check(header["typ"]=="JWT" || (!oidc && header["typ"]=="at+jwt"),"typ不一致");
     if(header.contains("kid")) check(header["kid"].is_string(),"kid不正");
     auto sig=decode(token.substr(q+1));
@@ -143,13 +149,13 @@ static Json validate(const string& token,const string& issuer,const string& audi
             check(id.is_string() && id!="","aud不正");
             match|=id==audience;
         }
-        if(oidc) check(aud.size()==1,"未信頼の追加audです");
+        if(oidc || access) check(aud.size()==1,"未信頼の追加audです");
     }
     check(match,"対象不一致");
     int64_t now=time(nullptr), exp=timestamp(j,"exp");
     check(now>0 && now<exp,"期限切れです");
     if(j.contains("nbf")) check(timestamp(j,"nbf")<=now,"有効期間前です");
-    if(oidc || j.contains("iat")) check(timestamp(j,"iat")<=now,"発行時刻が未来です");
+    if(oidc || access || j.contains("iat")) check(timestamp(j,"iat")<=now,"発行時刻が未来です");
     if(oidc){
         check(issuer.rfind("https://",0)==0 && issuer.find_first_of("?#")==issuer.npos,"issuer不正");
         check(!j.contains("azp") || j["azp"]==audience,"azp不一致");
@@ -218,7 +224,9 @@ static size_t receive(char* ptr,size_t size,size_t count,void* data) noexcept{
     if(!size || count>((1<<20)-out.size())/size) return 0;
     try{out.append(ptr,size*count);return size*count;}catch(...){return 0;}
 }
-static Json request(const string& url,const string& ca,const string& payload="",string* headers=nullptr){
+enum class Reply { json, revocation };
+static Json request(const string& url,const string& ca,const string& payload="",string* headers=nullptr,
+                    const char* bearer=nullptr,Reply reply=Reply::json){
     string result;
     Wipe wipe{result};
     unique_ptr<CURL,decltype(&curl_easy_cleanup)> c(curl_easy_init(),curl_easy_cleanup);
@@ -228,6 +236,11 @@ static Json request(const string& url,const string& ca,const string& payload="",
     };
     set(CURLOPT_URL,url.c_str());
     if(!payload.empty()) set(CURLOPT_POSTFIELDS,payload.c_str());
+    if(bearer){
+        // トークンはこの要求の Authorization ヘッダーだけに渡す。
+        set(CURLOPT_HTTPAUTH,long(CURLAUTH_BEARER));
+        set(CURLOPT_XOAUTH2_BEARER,bearer);
+    }
     if(headers){
         set(CURLOPT_HEADERFUNCTION,receive);
         set(CURLOPT_HEADERDATA,headers);
@@ -252,11 +265,20 @@ static Json request(const string& url,const string& ca,const string& payload="",
     }
     check(curl_easy_getinfo(c.get(),CURLINFO_RESPONSE_CODE,&code)==CURLE_OK,"HTTP状態取得失敗");
     check(code==200,"HTTPS応答不正: HTTP "+to_string(code));
+    // RFC 7009 の失効応答は空でもよく、本文ではなく状態コードで判定する。
+    if(reply==Reply::revocation) return nullptr;
+    if(bearer){
+        char* type=nullptr;
+        check(curl_easy_getinfo(c.get(),CURLINFO_CONTENT_TYPE,&type)==CURLE_OK && type,
+              "UserInfoの応答形式がありません");
+        string media(type);
+        media=media.substr(0,media.find(';'));
+        media.erase(media.find_last_not_of(" \t")+1);
+        check(curl_strequal(media.c_str(),"application/json"),"UserInfoはJSON形式が必要です");
+    }
     return parse(result);
 }
-static Value tokens(const string& url,const string& ca,string payload){
-    Wipe wipePayload{payload};
-    auto j=request(url,ca,payload);
+static void checkTokens(const Json& j){
     check(!j.contains("error") && j.contains("access_token") && j.contains("token_type"),
           "トークン応答不正");
     for(auto name:{"access_token","token_type","refresh_token","id_token"}){
@@ -266,6 +288,11 @@ static Value tokens(const string& url,const string& ca,string payload){
         check(!value.empty() && none_of(value.begin(),value.end(),
               [](unsigned char c){return c<=32 || c==127;}),"トークン応答の文字列不正");
     }
+}
+static Value tokens(const string& url,const string& ca,string payload){
+    Wipe wipePayload{payload};
+    auto j=request(url,ca,payload);
+    checkTokens(j);
     auto result=j.dump();
     Wipe wipeResult{result};
     return textValue(result);
@@ -274,6 +301,7 @@ static Value exchange(int n,Args a){
     return tokens(endpoint(a[0]),n==8?field(a[7]):"",form(a+1));
 }
 #include "provider.hpp"
+#include "claims.hpp"
 static Value readString(int,Args a){
     auto j=parse(field(a[0],1<<20));
     auto k=field(a[1]);
@@ -285,6 +313,9 @@ PLUGIN("hajimu_auth",
     API("再認証URL","oidc_authorization_url",providerAuthorize,7),
     API("認証時刻検証","oidc_verify_recent",verifyRecent,4),
     API("アクセストークン照合","oidc_verify_bound",verifyBound,4),
+    API("利用者情報取得","oidc_userinfo",userInfo<false>,4),
+    API("交換応答から利用者情報取得","oidc_userinfo_from_tokens",userInfo<true>,3),
+    API("確認済みメール取得","oidc_verified_email",verifiedEmail,4),
     API("発行者登録","oidc_discover",discover,2),
     API("CA指定発行者登録","oidc_discover_with_ca",discover,3),
     API("発行者情報","oidc_metadata",metadata,1),
@@ -293,6 +324,10 @@ PLUGIN("hajimu_auth",
     API("発行者検証","oidc_verify",verifyProvider,3),
     API("発行者コード交換","oidc_exchange",providerExchange,6),
     API("トークン更新","refresh_token",refresh,2),
+    API("ログアウトURL","oidc_end_session_url",endSession,5),
+    API("トークン失効","revoke_token",revoke,3),
+    API("トークン有効期限","token_expires_at",tokenDeadline,2),
+    API("トークン更新時刻","token_refresh_at",tokenDeadline,3),
     API("認証乱数","random_token",generate,0),
     API("検証子生成","pkce_verifier",generate,0),
     API("チャレンジ","pkce_challenge",derive,1),
@@ -304,4 +339,10 @@ PLUGIN("hajimu_auth",
     API("文字列項目","json_string",readString,2),
     API("JWT検証","verify_jwt",jwt,4),
     API("IDトークン検証","verify_id_token",oidc,5),
-    API("利用者識別子","oidc_subject",subject,5))
+    API("利用者識別子","oidc_subject",subject,5),
+    API("検証済み文字列","oidc_claim_string",idClaim<ClaimType::text>,4),
+    API("検証済み整数","oidc_claim_integer",idClaim<ClaimType::integer>,4),
+    API("検証済み真偽値","oidc_claim_bool",idClaim<ClaimType::boolean>,4),
+    API("利用者情報文字列","oidc_profile_string",profileClaim<ClaimType::text>,5),
+    API("利用者情報真偽値","oidc_profile_bool",profileClaim<ClaimType::boolean>,5),
+    API("スコープ照合","access_token_has_scopes",hasScopes,4))

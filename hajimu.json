@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "name": "hajimu_auth",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "OAuth 2.0、OpenID ConnectとJWT",
   "author": "Reo Shiozawa",
   "license": "MIT",

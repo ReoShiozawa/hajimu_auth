@@ -1,8 +1,15 @@
 # hajimu_auth
 
+## v0.2.0 の新機能
+
+[検証済みIDトークンとUserInfoの型付き項目取得、スコープ照合](examples/workflow.jp) を追加しました。
+OIDCの確認済みメール取得、トークンの失効、更新時刻の計算、ログアウトURLの生成も行えます。
+
+新機能はこのディレクトリで `make` を実行し、`取り込む "./hajimu_auth.hjp" として P` で試せます。
+
 ## 公式パッケージの導入
 
-v0.1.1 の対象は macOS arm64、Linux x64（Ubuntu 24.04）、Windows x64（MSYS2 UCRT64）です。はじむ v1.6.0 を使用します。
+v0.2.0 の対象は macOS arm64、Linux x64（Ubuntu 24.04）、Windows x64（MSYS2 UCRT64）です。はじむ v1.6.0 を使用します。
 新しいプロジェクトでは最初に `nihongo pkg init` を実行します。
 
 ```sh
@@ -88,7 +95,7 @@ var sub = A["利用者識別子"](token, publicPem, "https://id.example", "demo"
 |---|---|---|
 | 発行者登録 | oidc_discover(issuer, client) | 発行者ハンドル |
 | CA指定発行者登録 | oidc_discover_with_ca(issuer, client, caFile) | 固定CAファイル指定。同じ設定で以後も通信 |
-| 発行者情報 | oidc_metadata(h) | issuer、client_id、authorization_endpoint、token_endpoint、jwks_uri のJSON |
+| 発行者情報 | oidc_metadata(h) | issuer、client_id、authorization_endpoint、token_endpoint、jwks_uri と、登録時にあれば userinfo_endpoint、end_session_endpoint、revocation_endpoint のJSON |
 | 発行者コード交換 | oidc_exchange(h, redirect, code, verifier, expectedState, returnedState) | 登録済み送信先で交換したJSON |
 | 発行者検証 | oidc_verify(h, idToken, expectedNonce) | JWKSで署名検証し、登録値とnonceを検査したIDトークンのペイロードJSON |
 | 再認証URL | oidc_authorization_url(h, redirect, scope, state, nonce, verifier, maxAge) | 登録済みの認可先・clientを使う、max_age付き認可URL。openid スコープ必須 |
@@ -133,7 +140,7 @@ A["アクセストークン照合"](h, idToken, nonce, accessToken) に渡す。
 
 - [Discovery](https://openid.net/specs/openid-connect-discovery-1_0.html) は issuer 末尾のスラッシュを1個除いて
   /.well-known/openid-configuration を追加。返却 issuer は元の文字列と完全一致が必要。
-  認可・交換・JWKS のURLは同一HTTPSホスト・ポート表記に限定。クエリ、%エスケープ、
+  認可・交換・JWKS・UserInfo・ログアウト・失効のURLは同一HTTPSホスト・ポート表記に限定。クエリ、%エスケープ、
   ドットセグメント、別ドメインのCDNは非対応。メタデータの変更時には解除して再登録する。
 - [鍵更新](https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys) は初回検証時に取得。
   kid 必須、重複不可、最大64鍵。RSAの n/e をOpenSSLで取り込み、署名検証用途のRS256のみ選ぶ。
@@ -148,6 +155,146 @@ A["アクセストークン照合"](h, idToken, nonce, accessToken) に渡す。
   返れば旧値を原子的に置換する。通信結果が不明な場合に盲目的に再送しない。失効時は再認可する。
   自動保存・更新スケジュール・DPoPはない。更新応答を新規ログインの証明に使わない。
   更新時のIDトークンは初回とnonce要件が異なるため、自動で本人情報を上書きしない。
+
+## UserInfo と確認済みメール
+
+| 日本語 | English（引数順） | 成功時 |
+|---|---|---|
+| 交換応答から利用者情報取得 | oidc_userinfo_from_tokens(h, response, expectedNonce) | コード交換の応答から Bearer トークンと ID トークンを取り出し、本人照合済みの UserInfo JSON 文字列を返す |
+| 利用者情報取得 | oidc_userinfo(h, idToken, expectedNonce, accessToken) | 本人照合済みの UserInfo JSON 文字列 |
+| 確認済みメール取得 | oidc_verified_email(h, idToken, expectedNonce, accessToken) | 同じ照合を行い、email_verified が真のときだけ email を返す |
+
+認可時のスコープは用途に応じて `openid profile` または `openid email` とする。
+上記の認可応答を受け取った後の例。`nonce` は認可開始時にアプリが保持した値を使い、
+`result` には同じ発行者での初回の交換応答を渡す。各段階で null なら中止する。
+
+```text
+var result = A["発行者コード交換"](h, redirect, code, verifier, state, returnedState)
+var profile = A["交換応答から利用者情報取得"](h, result, nonce)
+var sub = A["文字列項目"](profile, "sub")
+```
+
+確認済みの連絡先だけが必要なら、上の `profile` と `sub` の取得を以下に置き換える。
+個別にトークンを渡す場合は、アプリ側で `token_type` が Bearer であることを先に確認する。
+
+```text
+var idToken = A["文字列項目"](result, "id_token")
+var access = A["文字列項目"](result, "access_token")
+var email = A["確認済みメール取得"](h, idToken, nonce, access)
+```
+
+email_verified が文字列の `"true"` の場合、未確認・欠落、空白や制御文字を含む
+アドレスなどは null。メールアドレスを利用者の
+識別キーにせず、発行者と sub の組を使う。
+
+3関数とも毎回 ID トークンを発行者検証し、at_hash があれば照合してから
+[UserInfo](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo) に HTTPS GET する。
+at_hash を必須にする場合は先に `アクセストークン照合` の成功も要求する。
+送信先は Discovery の userinfo_endpoint のみ。未掲載でも発行者登録はできるが、
+この3関数は null になる。登録時の CA 設定を引き継ぎ、転送先には追従しない。
+[Bearer トークン](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1) は接頭辞を付けずに渡す。
+Authorization ヘッダーにのみ付け、URLには含めない。
+
+HTTP 200 の application/json（最大1 MiB）のみ対応。署名・暗号化された UserInfo JWT は非対応。
+応答の sub が検証した ID トークンの sub と完全一致しなければ一切の属性を返さない。
+プロフィールの任意項目は省略されることがある。トークンや個人情報をログに残さない。
+
+## 検証済み項目とスコープ
+
+ローカルビルドで利用できる。登録時の発行者ハンドル `h` を使い、**未検証の JSON や
+デコードしただけのペイロードは受け付けない**。認可開始時に保持した nonce を渡す。
+
+| 日本語 | English（引数順） | 成功時 |
+|---|---|---|
+| 検証済み文字列 | oidc_claim_string(h, idToken, nonce, name) | ID トークンの文字列 |
+| 検証済み整数 | oidc_claim_integer(h, idToken, nonce, name) | ID トークンの整数 |
+| 検証済み真偽値 | oidc_claim_bool(h, idToken, nonce, name) | ID トークンの真または偽 |
+| 利用者情報文字列 | oidc_profile_string(h, idToken, nonce, accessToken, name) | 本人照合済み UserInfo の文字列 |
+| 利用者情報真偽値 | oidc_profile_bool(h, idToken, nonce, accessToken, name) | 本人照合済み UserInfo の真または偽 |
+| スコープ照合 | access_token_has_scopes(h, accessToken, audience, requiredScopes) | 必要な全スコープがあれば真、不足なら偽 |
+
+各項目取得は呼び出しごとに `発行者検証` を行う。UserInfo 用の2関数はさらに毎回
+登録先へ問い合わせ、ID トークンと sub が完全一致することを確認する。at_hash があれば送信前に照合する。
+name は最上位の項目名（1〜256バイト）。型変換は行わず、欠落、null、型違いは null。
+整数は −9007199254740991〜9007199254740991 に限る。email と phone_number の文字列は
+同じ応答の対応する確認フラグが真の場合のみ返す。scope と scp は項目取得の対象外。
+
+次は初回コード交換の結果から取り出したトークンを使う例。表示用の属性と API の権限を分ける。
+対象 API と必要な権限は信頼済みのアプリ設定に固定し、トークンやリクエストから決めない。
+
+```text
+var locale = A["検証済み文字列"](h, idToken, nonce, "locale")
+var zone = A["利用者情報文字列"](h, idToken, nonce, accessToken, "zoneinfo")
+var allowed = A["スコープ照合"](h, accessToken, "https://api.example", "reports:read export")
+```
+
+- スコープ照合には [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068.html) 形式の署名付き
+  JWT アクセストークンを使う。typ は at+jwt または application/at+jwt、署名は登録先の
+  JWKS と kid による RS256 に限定する。iss、単一の aud、登録した client_id、sub、jti、
+  iat、exp と、存在する場合は nbf を検査する。ID トークンや不透明なトークンは使えない。
+- scope と requiredScopes は [RFC 6749 のスコープ](https://www.rfc-editor.org/rfc/rfc6749.html#section-3.3)
+  を半角空白1個で区切った空でない文字列。順序を問わず大文字小文字を区別して完全一致で照合する。
+  未検証、scope の欠落・形式違い、空の要求は null。**真の場合だけ**スコープ条件を満たす。
+  失効状態や個々のデータへのアクセス権、利用者の一致は API 側でも確認する。
+  ID トークン、プロフィール、交換応答の scope、`文字列項目` の結果だけで認可しない。
+
+[examples/workflow.jp](examples/workflow.jp) は一時 CA とループバック TLS サーバーで
+コード交換から型付き取得、スコープの充足・不足までを試す。
+`make test HAJIMU=../../../jp/nihongo` が一時ディレクトリに例をコピーし、ポート番号を標準入力に渡す。
+出力は順に「ja-JP」「7」「偽」「Asia/Tokyo」「真」「真」「偽」「真」。固定のコード・state・nonce は試験専用。
+
+## 期限管理とログアウト
+
+ローカルビルドで使用する。時刻はすべて整数の Unix 秒。期限計算は通信せず、
+コード交換または更新の応答からアクセストークンの更新予定を求める。
+
+| 日本語 | English（引数順） | 成功時 |
+|---|---|---|
+| トークン有効期限 | token_expires_at(response, startedAt) | 要求開始時刻に expires_in を加えた時刻 |
+| トークン更新時刻 | token_refresh_at(response, startedAt, margin) | 期限から余裕秒数を引いた時刻。開始時刻より前にはしない |
+| ログアウトURL | oidc_end_session_url(h, idToken, expectedNonce, postLogoutRedirect, state) | ブラウザで開く RP 起点のログアウト URL |
+| トークン失効 | revoke_token(h, token, hint) | 登録済みの失効先が HTTP 200 を返せば真 |
+
+上記の発行者コード交換で得た `result` と、送信直前に記録した `startedAt` を使う例。
+通信時間を有効期間に足さないために要求開始時刻を基準とする。各呼び出しの失敗は null。
+
+```text
+var expires = A["トークン有効期限"](result, startedAt)
+var refreshAt = A["トークン更新時刻"](result, startedAt, 60)
+```
+
+応答には access_token、token_type、0以上の整数の expires_in が必要。開始と期限は
+0〜253402300799、余裕は0〜2147483647。期限は予定値で、ID トークンの exp や実際の失効状態を
+検査するものではない。自動更新しない。大きな数は表示時に丸められるため、数値のまま比較する。
+
+ログアウト時の例。認可時に保持した nonce と別に、ログアウト専用の state を作って
+一度だけ照合する。ブラウザの戻り先はアプリの信頼済み設定から指定する。
+
+```text
+var logoutState = A["認証乱数"]()
+var logoutUrl = A["ログアウトURL"](h, idToken, nonce, "https://app.example/bye", logoutState)
+var refresh = A["文字列項目"](result, "refresh_token")
+var accepted = A["トークン失効"](h, refresh, "refresh_token")
+```
+
+- ログアウト先は Discovery の end_session_endpoint に限定する。ID トークンは署名・期限・
+  発行者・対象・nonce を再検証する。期限切れのヒントは使えない。必要なら JWKS を取得するが、
+  ログアウト先への遷移はアプリ側で行う。URL には client_id、id_token_hint、
+  post_logout_redirect_uri、state が入るためログに残さない。戻り先は事前登録した HTTPS URL
+  を使い、クエリ・フラグメントを含めない。戻り値の state は `状態照合` で確認する。
+- 失効は RFC 7009 の公開クライアント用。Discovery の revocation_endpoint に client_id、
+  token、token_type_hint をフォームで POST する。hint は `access_token` または `refresh_token`。
+  認証方式の一覧がある場合は `none` 必須。省略時も公開クライアントで利用できることを事前に確認する。
+  同じ CA 設定を使い、転送しない。HTTP 200 は空本文でも成功で、送信したトークンが以前有効だった
+  ことや、関連するすべてのトークンが即時に使えなくなったことは証明しない。
+- 各送信先が未掲載なら対応する関数は null。外部の処理に失敗してもローカルセッションは終了し、
+  トークンを破棄する。発行者解除はハンドルと鍵キャッシュの破棄だけで、ログアウトや失効を代行しない。
+
+[examples/advanced.jp](examples/advanced.jp) は一時 CA とループバック TLS サーバーを使う実行例。
+`make test HAJIMU=../../../jp/nihongo` でサーバーのポート番号を標準入力から渡し、隔離した
+作業ディレクトリで実行する。交換後の有効秒数 3600、更新までの秒数 3540 に続き、
+URL 生成、失効受付、ハンドル解除の「真」が3行表示される。固定のコード・state・nonce・時刻は
+試験用であり、実際のブラウザでログアウトする例ではない。
 
 ## 署名検証
 

@@ -88,7 +88,9 @@ static int lifetime(const string& headers){
 }
 
 struct Provider {
-    string issuer,client,ca,tokenUrl,keysUrl,authUrl;
+    string issuer,client,ca,tokenUrl,keysUrl,authUrl,userInfoUrl;
+    string logoutUrl,revocationUrl;
+    bool publicRevocation=true;
     Keys keys;
     Clock::time_point expires{},retry{},miss{};
 
@@ -145,6 +147,21 @@ static Value discover(int n,Args a){
     p.authUrl=required(j,"authorization_endpoint");
     check(origin(p.keysUrl)==host && origin(p.tokenUrl)==host && origin(p.authUrl)==host,
           "異なるオリジンのエンドポイントです");
+    auto optionalEndpoint=[&](const char* name){
+        if(!j.contains(name)) return string{};
+        auto url=required(j,name);
+        check(origin(url)==host,"異なるオリジンのエンドポイントです");
+        return url;
+    };
+    p.userInfoUrl=optionalEndpoint("userinfo_endpoint");
+    p.logoutUrl=optionalEndpoint("end_session_endpoint");
+    p.revocationUrl=optionalEndpoint("revocation_endpoint");
+    if(!p.revocationUrl.empty() && j.contains("revocation_endpoint_auth_methods_supported")){
+        auto& methods=j["revocation_endpoint_auth_methods_supported"];
+        check(methods.is_array() && all_of(methods.begin(),methods.end(),
+              [](const Json& m){return m.is_string() && m!="";}),"失効認証方式が不正です");
+        p.publicRevocation=find(methods.begin(),methods.end(),"none")!=methods.end();
+    }
     auto supports=[&](const char* name,const char* value){
         check(j.contains(name) && j[name].is_array() &&
               find(j[name].begin(),j[name].end(),value)!=j[name].end(),"必要なOIDC機能がありません");
@@ -156,8 +173,12 @@ static Value discover(int n,Args a){
 }
 static Value metadata(int,Args a){
     auto& p=providers.get(a[0]);
-    return textValue(Json{{"issuer",p.issuer},{"client_id",p.client},{"jwks_uri",p.keysUrl},
-                          {"authorization_endpoint",p.authUrl},{"token_endpoint",p.tokenUrl}}.dump());
+    Json info{{"issuer",p.issuer},{"client_id",p.client},{"jwks_uri",p.keysUrl},
+              {"authorization_endpoint",p.authUrl},{"token_endpoint",p.tokenUrl}};
+    if(!p.userInfoUrl.empty()) info["userinfo_endpoint"]=p.userInfoUrl;
+    if(!p.logoutUrl.empty()) info["end_session_endpoint"]=p.logoutUrl;
+    if(!p.revocationUrl.empty()) info["revocation_endpoint"]=p.revocationUrl;
+    return textValue(info.dump());
 }
 static Value closeProvider(int,Args a){return providers.close(a[0]);}
 static Value reload(int,Args a){
@@ -177,10 +198,12 @@ static Value providerAuthorize(int,Args a){
     check(openid,"openidスコープが必要です");
     return textValue(authorization(p.authUrl,p.client,a+1)+"&max_age="+to_string(integer(a[6])));
 }
-static Json providerClaims(Args a){
-    auto& p=providers.get(a[0]);
-    return validate(field(a[1],65536),p.issuer,p.client,field(a[2]),
+static Json providerClaims(Provider& p,const string& idToken,const string& nonce){
+    return validate(idToken,p.issuer,p.client,nonce,
                     [&](const Json& h){return p.select(h);});
+}
+static Json providerClaims(Args a){
+    return providerClaims(providers.get(a[0]),field(a[1],65536),field(a[2]));
 }
 static Value verifyProvider(int,Args a){return textValue(providerClaims(a).dump());}
 static Value verifyRecent(int,Args a){
@@ -191,17 +214,67 @@ static Value verifyRecent(int,Args a){
     check(auth<=now && now-auth<=limit,"認証の有効時間を超えています");
     return textValue(claims.dump());
 }
+static void checkBinding(const Json& claims,const string& token){
+    // RS256 の at_hash は SHA-256 の左半分を使う。
+    Byte hash[crypto_hash_sha256_BYTES];
+    crypto_hash_sha256(hash,bytes(token),token.size());
+    check(equal(required(claims,"at_hash",22),encode(hash,sizeof hash/2)),"at_hash不一致");
+}
 static Value verifyBound(int,Args a){
     auto token=field(a[3],65536);
     Wipe wipe{token};
     check(all_of(token.begin(),token.end(),[](unsigned char c){return c>=33 && c<=126;}),
           "アクセストークン形式不正");
     auto claims=providerClaims(a);
-    // OIDC Core 3.1.3.8: RS256 uses the left half of the SHA-256 digest.
-    Byte hash[crypto_hash_sha256_BYTES];
-    crypto_hash_sha256(hash,bytes(token),token.size());
-    check(equal(required(claims,"at_hash",22),encode(hash,sizeof hash/2)),"at_hash不一致");
+    checkBinding(claims,token);
     return textValue(claims.dump());
+}
+static Json fetchUserInfo(Args a,bool fromResponse){
+    auto& p=providers.get(a[0]);
+    check(!p.userInfoUrl.empty(),"UserInfoの送信先が未登録です");
+    string idToken,token;
+    Wipe wipeId{idToken},wipeAccess{token};
+    if(fromResponse){
+        // 交換応答から取り出す場合はトークン種別も確認する。
+        auto raw=field(a[1],1<<20);
+        Wipe wipe{raw};
+        auto pair=parse(raw);
+        check(!pair.contains("error") && curl_strequal(required(pair,"token_type").c_str(),"Bearer"),
+              "Bearerの交換応答が必要です");
+        idToken=required(pair,"id_token",65536);
+        token=required(pair,"access_token",65536);
+    }else{
+        idToken=field(a[1],65536);
+        token=field(a[3],65536);
+    }
+    // RFC 6750 の Bearer 形式。末尾以外に = を許さない。
+    auto pad=token.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/");
+    check(pad!=0 && (pad==token.npos || token.find_first_not_of('=',pad)==token.npos),
+          "Bearerトークン形式不正");
+    auto claims=providerClaims(p,idToken,field(a[2]));
+    if(claims.contains("at_hash")) checkBinding(claims,token);
+    auto info=request(p.userInfoUrl,p.ca,"",nullptr,token.c_str());
+    // 検証済み ID トークンの本人と一致するまで属性は返さない。
+    check(!info.contains("error") && (!info.contains("iss") || info["iss"]==p.issuer),
+          "UserInfo応答不正");
+    check(required(info,"sub",255)==claims["sub"],"UserInfoのsub不一致");
+    return info;
+}
+template<bool fromResponse> static Value userInfo(int,Args a){
+    auto result=fetchUserInfo(a,fromResponse).dump();
+    Wipe wipe{result};
+    return textValue(result);
+}
+static Value verifiedEmail(int,Args a){
+    auto info=fetchUserInfo(a,false);
+    check(info.contains("email_verified") && info["email_verified"].is_boolean() &&
+          info["email_verified"].get<bool>(),"確認済みのメールアドレスが必要です");
+    auto email=required(info,"email");
+    auto at=email.find('@');
+    check(at>0 && at<email.size()-1 && at==email.rfind('@') &&
+          none_of(email.begin(),email.end(),[](unsigned char c){return c<=32 || c==127;}),
+          "メールアドレス形式不正");
+    return textValue(email);
 }
 static Value providerExchange(int,Args a){
     auto& p=providers.get(a[0]);
@@ -211,4 +284,45 @@ static Value refresh(int,Args a){
     auto& p=providers.get(a[0]);
     return tokens(p.tokenUrl,p.ca,"grant_type=refresh_token&client_id="+escape(p.client)+
                   "&refresh_token="+escape(field(a[1],65536)));
+}
+static Value endSession(int,Args a){
+    auto& p=providers.get(a[0]);
+    check(!p.logoutUrl.empty(),"ログアウト先が未登録です");
+    auto redirect=field(a[3]),state=field(a[4]);
+    origin(redirect);
+    auto id=field(a[1],65536);
+    Wipe wipeId{id};
+    // この発行者と認可セッションに結び付いた ID トークンだけをヒントにする。
+    providerClaims(p,id,field(a[2]));
+    auto url=p.logoutUrl+"?client_id="+escape(p.client)+"&id_token_hint="+escape(id)+
+             "&post_logout_redirect_uri="+escape(redirect)+"&state="+escape(state);
+    Wipe wipeUrl{url};
+    return textValue(url);
+}
+static Value revoke(int,Args a){
+    auto& p=providers.get(a[0]);
+    check(!p.revocationUrl.empty() && p.publicRevocation,"公開クライアントの失効先がありません");
+    auto hint=field(a[2]);
+    check(hint=="access_token" || hint=="refresh_token","失効トークン種別が不正です");
+    auto token=field(a[1],65536);
+    Wipe wipeToken{token};
+    check(all_of(token.begin(),token.end(),[](unsigned char c){return c>=33 && c<=126;}),
+          "失効トークン形式が不正です");
+    auto payload="client_id="+escape(p.client)+"&token_type_hint="+hint+"&token="+escape(token);
+    Wipe wipePayload{payload};
+    request(p.revocationUrl,p.ca,payload,nullptr,nullptr,Reply::revocation);
+    return hajimu_bool(true);
+}
+static Value tokenDeadline(int n,Args a){
+    auto raw=field(a[0],1<<20);
+    Wipe wipe{raw};
+    auto response=parse(raw);
+    checkTokens(response);
+    auto lifetime=timestamp(response,"expires_in");
+    auto start=num(a[1]);
+    check(start>=0 && trunc(start)==start && start<=253402300799LL-lifetime,
+          "要求時刻または有効期限が範囲外です");
+    // 要求開始を基準にし、更新の余裕が寿命より長ければ即時とする。
+    int margin=n==3?integer(a[2]):0;
+    return hajimu_number(start+max<int64_t>(0,lifetime-margin));
 }

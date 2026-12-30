@@ -1,0 +1,22 @@
+取り込む "./hajimu_auth.hjp" として A
+// 一時 TLS サーバーの試験用コードと nonce。標準入力はポート番号のみ。
+var port = trim(入力())
+var issuer = "https://127.0.0.1:" + port + "/tenant"
+var h = A["CA指定発行者登録"](issuer, "client", "./ca.pem")
+assert(not is_null(h),A["エラー"]())
+var verifier = A["検証子生成"]()
+var response = A["発行者コード交換"](h, "https://app.example/cb", "code", verifier, "s", "s")
+assert(not is_null(response),A["エラー"]())
+var idToken = A["文字列項目"](response, "id_token")
+var access = A["文字列項目"](response, "access_token")
+var nonce = "expected"
+表示(A["検証済み文字列"](h, idToken, nonce, "locale"))
+表示(A["検証済み整数"](h, idToken, nonce, "level"))
+表示(A["検証済み真偽値"](h, idToken, nonce, "email_verified"))
+表示(A["利用者情報文字列"](h, idToken, nonce, access, "zoneinfo"))
+表示(A["利用者情報真偽値"](h, idToken, nonce, access, "phone_number_verified"))
+// スコープは ID トークンではなく対象 API 用のアクセストークンで照合する。
+var resource = issuer + "/me"
+表示(A["スコープ照合"](h, access, resource, "openid profile"))
+表示(A["スコープ照合"](h, access, resource, "profile:write"))
+表示(A["発行者解除"](h))
