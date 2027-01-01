@@ -54,6 +54,14 @@ static set<string> scopeSet(const string& text){
     }
     return result;
 }
+// Shared strict access-token scope rule. Call only with the verified claims
+// of the same token, never a client-supplied JSON object.
+static bool accessScopeRule(const Json& claims,const string& client,const set<string>& wanted){
+    check(required(claims,"client_id")==client,"アクセストークンのクライアント不一致");
+    required(claims,"jti");
+    auto granted=scopeSet(required(claims,"scope"));
+    return includes(granted.begin(),granted.end(),wanted.begin(),wanted.end());
+}
 static Value hasScopes(int,Args a){
     auto& p=providers.get(a[0]);
     auto wanted=scopeSet(field(a[3]));
@@ -61,8 +69,26 @@ static Value hasScopes(int,Args a){
     Wipe wipe{token};
     auto claims=validate<true>(token,p.issuer,field(a[2]),"",
                                [&](const Json& header){return p.select(header);});
-    check(required(claims,"client_id")==p.client,"アクセストークンのクライアント不一致");
-    required(claims,"jti");
-    auto granted=scopeSet(required(claims,"scope"));
-    return hajimu_bool(includes(granted.begin(),granted.end(),wanted.begin(),wanted.end()));
+    return hajimu_bool(accessScopeRule(claims,p.client,wanted));
+}
+// Resource-server helper for a locally pinned public key. No discovery,
+// network call, token storage, role mapping, or resource ACL is performed.
+static Value offlinePrincipal(int,Args a){
+    auto token=field(a[0],65536);
+    Wipe wipe{token};
+    const auto issuer=field(a[2]),audience=field(a[3]),client=field(a[4]);
+    const auto wanted=scopeSet(field(a[5]));
+    origin(issuer); // same issuer syntax constraints as the existing provider.
+    auto key=pemKey(str(a[1]));
+    const auto claims=validate<true>(token,issuer,audience,"",
+                                    [&](const Json&){return key;});
+    check(accessScopeRule(claims,client,wanted),"必要なスコープが不足しています");
+    // Subject identifiers are issuer-scoped and opaque: never identify a
+    // principal by just the subject, display name, email or asserted role.
+    Json receipt={{"contract","hajimu-access-principal/1"},
+                  {"issuer",issuer},{"subject",required(claims,"sub")},
+                  {"audience",audience},{"client_id",client},
+                  {"required_scopes",vector<string>(wanted.begin(),wanted.end())},
+                  {"expires_at",timestamp(claims,"exp")}};
+    return textValue(receipt.dump());
 }
