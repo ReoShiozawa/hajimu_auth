@@ -345,4 +345,5 @@ PLUGIN("hajimu_auth",
     API("検証済み真偽値","oidc_claim_bool",idClaim<ClaimType::boolean>,4),
     API("利用者情報文字列","oidc_profile_string",profileClaim<ClaimType::text>,5),
     API("利用者情報真偽値","oidc_profile_bool",profileClaim<ClaimType::boolean>,5),
-    API("スコープ照合","access_token_has_scopes",hasScopes,4))
+    API("スコープ照合","access_token_has_scopes",hasScopes,4),
+    API("固定鍵アクセストークン主体","access_principal_with_pem",offlinePrincipal,6))
